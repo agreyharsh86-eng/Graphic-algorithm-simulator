@@ -283,13 +283,22 @@ class GraphSimulator(tk.Tk):
         # run generator in separate thread to keep UI responsive
         self._running = True
         self._step_once = False
-        thread = threading.Thread(target=self._run_generator_thread, args=(gen,), daemon=True)
+        thread = threading.Thread(
+            target=self._run_generator_thread,
+            args=(gen, algo, start, target),
+            daemon=True,
+        )
         thread.start()
 
-    def _run_generator_thread(self, gen):
+    def _run_generator_thread(self, gen, algo, start, target):
+        steps = []
+        actions = []
+        error = None
         try:
             for action in gen:
                 # actions are dicts describing visualization operations
+                actions.append(action)
+                steps.append(self._describe_action(action, algo))
                 self.apply_action(action)
                 # wait while paused
                 while not self._running and not self._step_once:
@@ -301,9 +310,120 @@ class GraphSimulator(tk.Tk):
                 time.sleep(self._speed)
         except Exception as e:
             print("Algorithm thread error:", e)
+            error = str(e)
         finally:
-            self.status("Algorithm finished.")
             self._running = False
+            self.after(
+                0, self._finish_algorithm, algo, start, target, actions, steps, error
+            )
+
+    def _describe_action(self, action, algo):
+        typ = action.get("type")
+        node = action.get("node")
+        if typ == "frontier":
+            if algo == "BFS":
+                return f"Added node {node} to the queue for later exploration."
+            if algo == "DFS":
+                return f"Pushed node {node} onto the stack for later exploration."
+            distance = action.get("distance")
+            return f"Added node {node} to the priority queue at distance {distance}."
+        if typ == "visit":
+            if algo == "BFS":
+                return f"Removed node {node} from the front of the queue and explored it."
+            if algo == "DFS":
+                return f"Popped node {node} from the stack and explored it."
+            return f"Settled node {node} at distance {action.get('distance')}."
+        if typ == "edge_frontier":
+            u, v = action["edge"]
+            if algo == "Dijkstra":
+                return (
+                    f"Checked edge {u}-{v}; the candidate distance to {v} is "
+                    f"{action.get('distance')}."
+                )
+            return f"Discovered node {v} from node {u} by checking edge {u}-{v}."
+        if typ == "edge_visit":
+            u, v = action["edge"]
+            return f"Processed edge {u}-{v}."
+        if typ == "path":
+            path = " -> ".join(map(str, action["path"]))
+            distance = action.get("distance")
+            if algo == "Dijkstra":
+                return f"Reached the target. Shortest path: {path} (total weight {distance})."
+            return f"Reached the target. Path: {path}."
+        if typ == "info":
+            text = action.get("text", "")
+            if algo == "BFS" and text.startswith("Queue:"):
+                return f"After exploring this node, {text.lower()}."
+            if algo == "DFS" and text.startswith("Stack:"):
+                return f"After exploring this node, {text.lower()}."
+            if algo == "Dijkstra" and text.startswith("Visited="):
+                return f"Current shortest-distance state: {text}."
+            return text
+        return f"Performed action: {typ}."
+
+    def _finish_algorithm(self, algo, start, target, actions, steps, error):
+        self._running = False
+        if error is not None:
+            self.status(f"Algorithm failed: {error}")
+            messagebox.showerror("Algorithm error", error, parent=self)
+            return
+
+        self.status("Algorithm finished.")
+        visited_nodes = [
+            action["node"] for action in actions if action.get("type") == "visit"
+        ]
+        path_step = next(
+            (action for action in steps if action.startswith("Reached the target.")),
+            None,
+        )
+        if path_step:
+            result = path_step
+        elif target is not None:
+            result = f"Target {target} is not reachable from start node {start}."
+        else:
+            result = (
+                f"Traversal completed from node {start}; explored "
+                f"{len(visited_nodes)} reachable node(s)."
+            )
+
+        window = tk.Toplevel(self)
+        window.title(f"{algo} - Run Explanation")
+        window.geometry("560x420")
+        window.transient(self)
+
+        content = tk.Frame(window, padx=10, pady=10)
+        content.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            content,
+            text=f"{algo} run: start node {start}"
+            + (f", target node {target}" if target is not None else ", no target"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 6))
+        tk.Label(content, text=f"Result: {result}", anchor="w", justify="left").pack(
+            fill=tk.X, pady=(0, 8)
+        )
+
+        text_frame = tk.Frame(content)
+        text_frame.pack(fill=tk.BOTH, expand=True)
+        scrollbar = ttk.Scrollbar(text_frame)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        explanation = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            yscrollcommand=scrollbar.set,
+            padx=6,
+            pady=6,
+        )
+        explanation.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.configure(command=explanation.yview)
+        for index, step_text in enumerate(steps, start=1):
+            explanation.insert(tk.END, f"{index}. {step_text}\n")
+        if not steps:
+            explanation.insert(tk.END, "No algorithm steps were recorded.\n")
+        explanation.configure(state=tk.DISABLED)
+        ttk.Button(content, text="Close", command=window.destroy).pack(
+            anchor="e", pady=(8, 0)
+        )
 
     def step(self):
         # single-step: if not running, allow one action then pause
@@ -395,7 +515,7 @@ class GraphSimulator(tk.Tk):
                     stack.append(v)
                     yield {"type": "frontier", "node": v}
                     yield {"type": "edge_frontier", "edge": (u, v)}
-            yield {"type": "info", "text": f"Stack top: {stack[-1] if stack else None}"}
+            yield {"type": "info", "text": f"Stack: {stack}"}
         if target is not None:
             yield {"type": "info", "text": "Target not reachable"}
 
@@ -405,26 +525,30 @@ class GraphSimulator(tk.Tk):
         dist[start] = 0
         pq = [(0, start)]
         visited = set()
-        yield {"type": "frontier", "node": start}
+        yield {"type": "frontier", "node": start, "distance": 0}
         while pq:
             d, u = heapq.heappop(pq)
             if u in visited:
                 continue
             visited.add(u)
-            yield {"type": "visit", "node": u}
+            yield {"type": "visit", "node": u, "distance": d}
             if target is not None and u == target:
                 path = self._reconstruct_path(parent, start, target)
-                yield {"type": "path", "path": path}
+                yield {"type": "path", "path": path, "distance": d}
                 return
             for v, w, _ in self.adj.get(u, []):
                 nd = d + w
-                yield {"type": "edge_frontier", "edge": (u, v)}
+                yield {"type": "edge_frontier", "edge": (u, v), "distance": nd}
                 if nd < dist[v]:
                     dist[v] = nd
                     parent[v] = u
                     heapq.heappush(pq, (nd, v))
-                    yield {"type": "frontier", "node": v}
-            yield {"type": "info", "text": f"Visited={sorted(list(visited))}"}
+                    yield {"type": "frontier", "node": v, "distance": nd}
+            distances = {node: dist[node] for node in sorted(dist)}
+            yield {
+                "type": "info",
+                "text": f"Visited={sorted(visited)}; distances={distances}",
+            }
         if target is not None:
             yield {"type": "info", "text": "Target not reachable"}
 
